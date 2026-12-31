@@ -25,6 +25,11 @@ plasma-pa
 konsole
 dolphin
 plasma-discover
+curl
+zstd
+kde-cli-tools
+kdialog
+pkexec
 flatpak
 plasma-discover-backend-flatpak
 ca-certificates
@@ -49,6 +54,7 @@ thunderbird-l10n-pl
 kde-config-sddm
 plymouth
 plymouth-themes
+plymouth-label
 librsvg2-bin
 fonts-noto
 locales
@@ -1668,6 +1674,26 @@ fun refresh() {
   for (i = 0; i < 8; i++) d[i].SetOpacity(1 - Math.Int((t / 4 - i + 800) % 8) / 9);
 }
 Plymouth.SetRefreshFunction(refresh);
+bar = Image("bar.png");
+x = Window.GetWidth() / 2 - 150;
+y = Window.GetHeight() / 2 + 250;
+back = Sprite(bar.Scale(300, 8));
+back.SetPosition(x, y, 1);
+back.SetOpacity(0.2);
+fill = Sprite();
+fill.SetPosition(x, y, 2);
+label = Sprite();
+best = 0;
+fun progress(duration, p) {
+  if (p > 1) p = 1;
+  if (p < best) return;
+  best = p;
+  fill.SetImage(bar.Scale(Math.Int(300 * p) + 1, 8));
+  txt = Image.Text("Uruchamianie: ok. " + Math.Int(p * 100) + "%", 1, 1, 1);
+  label.SetImage(txt);
+  label.SetPosition(Window.GetWidth() / 2 - txt.GetWidth() / 2, y + 22, 2);
+}
+Plymouth.SetBootProgressFunction(progress);
 S
 echo '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="4" fill="#fff"/></svg>' > $B/dot.svg
 
@@ -1692,6 +1718,64 @@ S
 chmod +x $I/usr/local/bin/linkos-firstlogin
 printf '[Desktop Entry]\nType=Application\nName=LinkOS setup\nExec=/usr/local/bin/linkos-firstlogin\nOnlyShowIn=KDE;\n' > $I/etc/xdg/autostart/linkos.desktop
 
+# Lokalne AI (Ollama, tylko procesor) i ekran powitalny
+mkdir -p $I/usr/local/sbin $I/usr/share/applications $I/etc/systemd/system
+cat > $I/etc/systemd/system/ollama.service <<'S'
+[Unit]
+Description=LinkOS lokalne AI
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/ollama serve
+DynamicUser=yes
+StateDirectory=ollama
+Environment=HOME=/var/lib/ollama OLLAMA_MODELS=/var/lib/ollama/models OLLAMA_HOST=127.0.0.1:11434
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+S
+cat > $I/usr/local/bin/linkos-ai <<'S'
+#!/bin/bash
+echo "LinkOS AI. Pierwsze uruchomienie pobiera model (ok. 800 MB, potrzebny internet)."
+echo "Potem dziala bez internetu. Wyjscie: /bye"
+ollama run gemma3:1b || read -p "Blad. Sprawdz internet i wolna pamiec. Enter..."
+S
+printf '[Desktop Entry]\nType=Application\nName=LinkOS AI\nExec=konsole -e /usr/local/bin/linkos-ai\nIcon=/usr/share/linkos/logo.png\nCategories=Utility;\n' > $I/usr/share/applications/linkos-ai.desktop
+
+cat > $I/usr/local/sbin/linkos-setuser <<'S'
+#!/bin/bash
+# Zmienia nazwe i haslo tylko tego uzytkownika, ktory wywolal pkexec
+set -e
+u=$(id -nu "${PKEXEC_UID:?}")
+[ "$PKEXEC_UID" -ge 1000 ]
+IFS= read -r name
+IFS= read -r pass
+[ -n "$pass" ]
+chfn -f "${name//[:,=]/}" "$u"
+printf '%s:%s\n' "$u" "$pass" | chpasswd
+S
+cat > $I/usr/local/bin/linkos-welcome <<'S'
+#!/bin/bash
+flag="$HOME/.config/linkos-welcome-done"
+[ -e "$flag" ] && exit 0
+T="Witaj w LinkOS"
+kdialog --title "$T" --msgbox "Witaj w LinkOS! Skonfigurujmy Twoje konto."
+name=$(kdialog --title "$T" --inputbox "Jak masz na imie?") || exit 0
+while true; do
+  p1=$(kdialog --title "$T" --password "Ustaw nowe haslo (min. 6 znakow):") || exit 0
+  p2=$(kdialog --title "$T" --password "Powtorz haslo:") || exit 0
+  [ "$p1" = "$p2" ] && [ ${#p1} -ge 6 ] && break
+  kdialog --title "$T" --error "Hasla sa rozne albo za krotkie."
+done
+if printf '%s\n%s\n' "$name" "$p1" | pkexec /usr/local/sbin/linkos-setuser; then
+  touch "$flag"
+  kdialog --title "$T" --msgbox "Gotowe! Asystenta znajdziesz w menu Start: LinkOS AI."
+else
+  kdialog --title "$T" --error "Nie udalo sie zapisac. Sprobuje ponownie po zalogowaniu."
+fi
+S
+chmod +x $I/usr/local/bin/linkos-ai $I/usr/local/bin/linkos-welcome $I/usr/local/sbin/linkos-setuser
+printf '[Desktop Entry]\nType=Application\nName=Witaj w LinkOS\nExec=/usr/local/bin/linkos-welcome\nOnlyShowIn=KDE;\n' > $I/etc/xdg/autostart/linkos-welcome.desktop
+
 cat > config/hooks/normal/9000-linkos.hook.chroot <<'S'
 #!/bin/sh
 set -e
@@ -1700,8 +1784,15 @@ T=/usr/share/plymouth/themes/linkos
 rsvg-convert $S/wallpaper.svg -o $S/wallpaper.png
 cp $S/wallpaper.png /usr/share/wallpapers/LinkOS/contents/images/1920x1080.png
 rsvg-convert $S/dot.svg -o $T/dot.png
+echo '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="8"><rect width="300" height="8" fill="#19c8f5"/></svg>' | rsvg-convert -o $T/bar.png
 sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="LinkOS 1.0"/; s/^NAME=.*/NAME="LinkOS"/' /usr/lib/os-release
 plymouth-set-default-theme -R linkos
+cd /tmp
+curl -fL --retry 3 -o o.tar.zst https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst
+tar --zstd -xf o.tar.zst -C /usr/local --exclude='*cuda*' --exclude='*mlx*' --exclude='*rocm*' --exclude='*vulkan*'
+rm o.tar.zst
+test -x /usr/local/bin/ollama
+systemctl enable ollama.service
 flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || echo "UWAGA: nie dodano Flathub"
 S
 chmod +x config/hooks/normal/9000-linkos.hook.chroot
